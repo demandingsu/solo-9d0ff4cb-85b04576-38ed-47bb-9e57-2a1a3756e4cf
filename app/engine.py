@@ -24,6 +24,9 @@ HAN_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 
 SEG_COUNT_CAP = 100_000
 
+# 工作台注音区分页：每页最多保留这么多个注音字格在 DOM 中
+PAGE_SIZE_DEFAULT = 100
+
 
 def is_han_char(ch: str) -> bool:
     return bool(ch) and HAN_RE.fullmatch(ch) is not None
@@ -631,3 +634,68 @@ def build_tokens(content: str, analysis: dict[str, Any]) -> list[dict[str, Any]]
         else:
             tokens.append({"kind": "han", "ch": ch, "hi": hi, "info": analysis["hi_info"].get(hi, {})})
     return tokens
+
+
+def paginate_tokens(tokens: list[dict[str, Any]], page_size: int = PAGE_SIZE_DEFAULT) -> list[dict[str, Any]]:
+    """把整篇 token 流按「每页至多 page_size 个汉字字格」切成页。
+
+    规则（纯函数，不依赖 Flask，便于自测）：
+    - 每个汉字 token 恰好属于一页；一页内汉字数 <= page_size。
+    - 非汉字原文（标点、空格、换行等）跟在当前页最后一个汉字后面，
+      即落在该页，保证原文顺序与换行/标点不丢失；汉字之前出现的
+      原文（如课文开头的标点）属于第一页。
+    - 所有页 token 拼起来与原 token 流完全一致（种类、顺序、数量不变）。
+    - 没有汉字时返回单页（可能只有原文 token，也可能为空）。
+
+    每页附带：index（0 起）、han_start/han_end（该页覆盖的全局字位
+    半开区间；无汉字页为 None）、han_count、first_han/last_han（首尾
+    汉字全局序号，无汉字为 None）。
+    """
+    if page_size <= 0:
+        raise ValueError("page_size 必须是正整数")
+
+    # 第一步：按汉字序号给每个汉字定页（页号 = hi // page_size），
+    # 非汉字原文先记录，稍后就近归入它前面的页。
+    page_count = 0
+    for token in tokens:
+        if token.get("kind") == "han":
+            page_count = max(page_count, int(token["hi"]) // page_size + 1)
+    page_count = max(page_count, 1)
+
+    buckets: list[list[dict[str, Any]]] = [[] for _ in range(page_count)]
+    han_seen: list[int] = [0] * page_count
+    han_min: list[int | None] = [None] * page_count
+    han_max: list[int | None] = [None] * page_count
+    last_page_with_han = -1  # 原文 token 跟随的目标页（前面最近的含汉字页）
+
+    for token in tokens:
+        if token.get("kind") == "han":
+            hi = int(token["hi"])
+            pg = hi // page_size
+            buckets[pg].append(token)
+            han_seen[pg] += 1
+            han_min[pg] = hi if han_min[pg] is None else min(han_min[pg], hi)
+            han_max[pg] = hi if han_max[pg] is None else max(han_max[pg], hi)
+            last_page_with_han = pg
+        else:
+            # 标点/换行/空格：跟在它前面最近的汉字所在页；
+            # 若出现在任何汉字之前（如课文开头标点），归入第一页
+            target = last_page_with_han if last_page_with_han >= 0 else 0
+            buckets[target].append(token)
+
+    pages: list[dict[str, Any]] = []
+    for idx, bucket in enumerate(buckets):
+        start = han_min[idx]
+        end = (han_max[idx] + 1) if han_max[idx] is not None else None
+        pages.append(
+            {
+                "index": idx,
+                "tokens": bucket,
+                "han_count": han_seen[idx],
+                "han_start": start,
+                "han_end": end,
+                "first_han": start,
+                "last_han": han_max[idx],
+            }
+        )
+    return pages

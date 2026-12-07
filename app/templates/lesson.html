@@ -32,9 +32,11 @@
       </span>
       <span class="blocker-msg">{{ b.message }}</span>
       {% if b.start_hi is defined and b.start_hi is not none %}
-        <a class="btn btn-small" href="#han-{{ b.start_hi }}">定位字位</a>
+        <a class="btn btn-small js-goto-hi" data-hi="{{ b.start_hi }}"
+           href="{{ url_for('main.lesson_page', text_id=text.id, page=(b.start_hi // page_size + 1)) }}#han-{{ b.start_hi }}">定位字位</a>
       {% elif b.han_start is defined and b.han_start is not none %}
-        <a class="btn btn-small" href="#han-{{ b.han_start }}">定位原处</a>
+        <a class="btn btn-small js-goto-hi" data-hi="{{ b.han_start }}"
+           href="{{ url_for('main.lesson_page', text_id=text.id, page=(b.han_start // page_size + 1)) }}#han-{{ b.han_start }}">定位原处</a>
       {% endif %}
     </li>
     {% endfor %}
@@ -53,17 +55,22 @@
       </div>
 
       <p class="hint no-print" id="pick-hint">
-        点击按钮进入指定模式后，在课文里依次点选片段的<strong>第一个字和最后一个字</strong>（片段必须在同一段连续汉字内），
-        然后为该片段选择词表中的词和读音组。
+        点击按钮进入指定模式后，在课文里依次点选片段的<strong>第一个字和最后一个字</strong>（片段必须在同一段连续汉字内）；
+        长课文已按每页至多 {{ page_size }} 个字格分页，可以先点首字再翻到后页继续点同一连续汉字段里的尾字，
+        选区按全文汉字字位记录，翻回原页仍能看到高亮。
       </p>
       <div id="pick-bar" class="pick-bar no-print" hidden>
         <span>已选范围：<strong id="pick-range-text"></strong></span>
+        <span id="pick-cross-note" class="pick-cross-note" hidden>首字已记录，可翻到后页继续点同一段里的尾字。</span>
         <button type="button" id="pick-open" class="btn btn-small btn-primary">选择用词和读音</button>
         <button type="button" id="pick-reset" class="btn btn-small">重新点选</button>
         <button type="button" id="pick-exit" class="btn btn-small btn-ghost">退出模式</button>
       </div>
 
-      <div class="text-sheet" id="text-sheet">{% for t in tokens %}{%- if t.kind == 'text' -%}<span class="raw-ch">{{ t.ch }}</span>{%- else -%}<button type="button" class="{{ t.cell_class }}" id="han-{{ t.hi }}" data-hi="{{ t.hi }}" data-run="{{ t.info.run_index if t.info.run_index is defined else -1 }}" data-ch="{{ t.ch }}" title="{{ t.title }}"><span class="py">{{ t.py_text }}</span><span class="hz">{{ t.ch }}</span></button>{%- endif -%}{% endfor %}</div>
+      {% include "_pager.html" %}
+      <div id="page-status" class="page-status no-print" role="status" aria-live="polite" hidden></div>
+      <div class="text-sheet" id="text-sheet" data-total-pages="{{ total_pages }}" data-page-size="{{ page_size }}">{% for t in tokens %}{%- if t.kind == 'text' -%}<span class="raw-ch">{{ t.ch }}</span>{%- else -%}<button type="button" class="{{ t.cls }}" id="han-{{ t.hi }}" data-hi="{{ t.hi }}" data-run="{{ t.run }}" data-ch="{{ t.ch }}" title="{{ t.title }}"><span class="py">{{ t.py }}</span><span class="hz">{{ t.ch }}</span></button>{%- endif -%}{% endfor %}</div>
+      {% with pager_place='bottom' %}{% include "_pager.html" %}{% endwith %}
 
       <div class="legend no-print">
         <span><i class="dot dot-ok"></i>拼音唯一</span>
@@ -227,6 +234,8 @@
             </p>
           {% endif %}
           <div class="sel-actions">
+            <a class="btn btn-small js-goto-hi" data-hi="{{ s.han_start }}"
+               href="{{ url_for('main.lesson_page', text_id=text.id, page=(s.han_start // page_size + 1)) }}#han-{{ s.han_start }}">定位原处</a>
             <button type="button" class="btn btn-small" data-reselect="{{ s.id }}">重选</button>
             <form method="post" action="{{ url_for('main.delete_selection', selection_id=s.id) }}" class="inline-form"
                   data-confirm="取消「{{ s.span_text }}」处的人工指定？">

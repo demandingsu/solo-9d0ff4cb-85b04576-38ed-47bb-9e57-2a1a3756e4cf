@@ -152,6 +152,34 @@ textarea { resize: vertical; line-height: 1.7; }
 
 /* ---------------- 课文逐字 sheet ---------------- */
 .sheet-toolbar { display: flex; justify-content: flex-end; }
+
+/* ---------------- 注音区分页 ---------------- */
+.pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; margin: 12px 0 10px; padding: 9px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: #fbf9f2;
+}
+.pager + .pager { margin-top: 14px; }
+.pager-left, .pager-right { display: flex; gap: 8px; align-items: center; }
+.pager-center { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.pager-now { font-weight: 800; font-size: 14.5px; color: var(--accent-dark); }
+.pager-range { font-size: 12.5px; color: var(--muted); }
+.pager-link.is-disabled { opacity: .45; pointer-events: none; }
+.page-status {
+  margin: 8px 0; padding: 8px 12px; border-radius: 9px; font-size: 13.5px;
+  background: var(--accent-soft); border: 1px solid #c5d6f7; color: #1e3a8a;
+}
+.page-status.is-error { background: var(--warn-bg); border-color: #ecd29a; color: #92400e; }
+.pick-cross-note {
+  font-weight: 800; background: #fff; border: 1px solid #9db6ee; color: var(--accent-dark);
+  border-radius: 999px; padding: 2px 10px; font-size: 12.5px;
+}
+.han-cell.flash-anchor { animation: flash-anchor 1.5s ease-out 1; }
+@keyframes flash-anchor {
+  0% { box-shadow: 0 0 0 3px #f59e0b; background: #fef3c7; }
+  100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+}
+
 .pick-bar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   background: var(--accent-soft); border: 1px solid #c5d6f7; color: #1e3a8a;

@@ -1,0 +1,31 @@
+{# 注音区分页条：无 JS 时是普通 ?page=n 链接（整页刷新），有 JS 时被接管为异步取页 #}
+{% if total_pages > 1 %}
+<nav class="pager no-print" aria-label="注音区分页" data-pager="{{ pager_place|default('top') }}">
+  <div class="pager-left">
+    <a class="btn btn-small btn-ghost pager-link" data-page="1"
+       href="{{ url_for('main.lesson_page', text_id=text.id, page=1) }}">« 首页</a>
+    <a class="btn btn-small btn-ghost pager-link" data-page="{{ current_page - 1 if current_page > 1 else 1 }}"
+       href="{{ url_for('main.lesson_page', text_id=text.id, page=(current_page - 1 if current_page > 1 else 1)) }}"
+       {% if current_page == 1 %}aria-disabled="true" tabindex="-1"{% endif %}>‹ 上一页</a>
+  </div>
+  <div class="pager-center">
+    <span class="pager-now">第 <strong class="pager-current">{{ current_page }}</strong> / {{ total_pages }} 页</span>
+    <span class="pager-range">
+      本页字位
+      {% if sheet_pages[current_page - 1].han_count %}
+        {{ sheet_pages[current_page - 1].han_start + 1 }}–{{ sheet_pages[current_page - 1].han_end }}
+      {% else %}
+        无字格
+      {% endif %}
+      （共 {{ analysis.han_count }} 个汉字，每页至多 {{ page_size }} 格）
+    </span>
+  </div>
+  <div class="pager-right">
+    <a class="btn btn-small btn-ghost pager-link" data-page="{{ current_page + 1 if current_page < total_pages else total_pages }}"
+       href="{{ url_for('main.lesson_page', text_id=text.id, page=(current_page + 1 if current_page < total_pages else total_pages)) }}"
+       {% if current_page == total_pages %}aria-disabled="true" tabindex="-1"{% endif %}>下一页 ›</a>
+    <a class="btn btn-small btn-ghost pager-link" data-page="{{ total_pages }}"
+       href="{{ url_for('main.lesson_page', text_id=text.id, page=total_pages) }}">末页 »</a>
+  </div>
+</nav>
+{% endif %}

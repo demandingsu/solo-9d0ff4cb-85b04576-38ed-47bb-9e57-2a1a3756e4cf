@@ -5,7 +5,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .engine import analyze, build_tokens, han_units
+from .engine import (
+    PAGE_SIZE_DEFAULT,
+    analyze,
+    build_tokens,
+    han_units,
+    paginate_tokens,
+)
 
 
 def load_lesson(db, text_id: int) -> dict[str, Any] | None:
@@ -106,8 +112,10 @@ def present_lesson_tokens(tokens: list[dict[str, Any]], marks: dict[int, list[di
 
 
 def lesson_bootstrap_json(lesson: dict[str, Any]) -> dict[str, Any]:
-    """给前端模态框用的精简词表/选择数据。"""
+    """给前端模态框/分页用的精简词表/选择数据（另附原文与分页参数）。"""
     return {
+        "content": lesson["text"]["content"],
+        "page_size": PAGE_SIZE_DEFAULT,
         "words": [
             {
                 "id": w["id"],
@@ -129,6 +137,46 @@ def lesson_bootstrap_json(lesson: dict[str, Any]) -> dict[str, Any]:
             for s in lesson["selections"]
         ],
     }
+
+
+def sheet_token_json(token: dict[str, Any]) -> dict[str, Any]:
+    """把一个展示 token 序列化成前端可重建 DOM 的精简结构。"""
+    if token.get("kind") != "han":
+        return {"kind": "text", "ch": token["ch"]}
+    info = token.get("info") or {}
+    return {
+        "kind": "han",
+        "ch": token["ch"],
+        "hi": token["hi"],
+        "run": info.get("run_index", -1),
+        "cls": token.get("cell_class", "han-cell"),
+        "py": token.get("py_text", ""),
+        "title": token.get("title", ""),
+    }
+
+
+def lesson_sheet_pages(
+    lesson: dict[str, Any],
+    analysis: dict[str, Any],
+    page_size: int = PAGE_SIZE_DEFAULT,
+) -> list[dict[str, Any]]:
+    """工作台注音区分页：每页至多 page_size 个字格，标点/换行随原文保留。"""
+    tokens = present_lesson_tokens(
+        lesson_tokens(lesson, analysis), selection_marks(analysis)
+    )
+    pages = paginate_tokens(tokens, page_size)
+    for page in pages:
+        page["tokens"] = [sheet_token_json(t) for t in page["tokens"]]
+    return pages
+
+
+def clamp_page(page: Any, total_pages: int) -> int:
+    """把外部传入的页码收敛到合法区间；非整数按第 1 页处理。"""
+    try:
+        idx = int(page)
+    except (TypeError, ValueError):
+        idx = 1
+    return max(1, min(idx, total_pages))
 
 
 EXAMPLE_TITLE = "示例课：明天我们学习汉字"
@@ -196,3 +244,65 @@ def seed_example(db) -> int:
     )
     db.commit()
     return text_id
+
+
+# 长课文：第一段 120 个汉字（超过单页 100 格上限，必然跨页），
+# 标点+换行后再给一段短句。词表除单字外还含一个跨过第 1/2 页边界的
+# 四字词「秋冬春夏」（全局字位 99–102），用于演示翻页后继续点尾字。
+LONG_EXAMPLE_TITLE = "长课文示例：四季歌（跨页点选演示）"
+LONG_EXAMPLE_CONTENT = ("春夏秋冬" * 30) + "。\n日月山水。"
+
+LONG_EXAMPLE_WORDS = [
+    ("春", [["chūn"]]),
+    ("夏", [["xià"]]),
+    ("秋", [["qiū"]]),
+    ("冬", [["dōng"]]),
+    ("日", [["rì"]]),
+    ("月", [["yuè"]]),
+    ("山", [["shān"]]),
+    ("水", [["shuǐ"]]),
+    ("秋冬春夏", [["qiū", "dōng", "chūn", "xià"]]),
+]
+
+# 跨页词在第一段中的起点（0 起全局字位）：落在第 1 页末尾、尾两字在第 2 页
+LONG_EXAMPLE_CROSS_SPAN = "秋冬春夏"
+
+
+def seed_long_example(db) -> int:
+    """创建长课文示例：124 个汉字分两页，开箱可打印，专门用于跨页点选演示。"""
+    cur = db.execute(
+        "INSERT INTO texts (title, content) VALUES (?, ?)",
+        (LONG_EXAMPLE_TITLE, LONG_EXAMPLE_CONTENT),
+    )
+    text_id = cur.lastrowid
+    word_ids: dict[str, int] = {}
+    for word, groups in LONG_EXAMPLE_WORDS:
+        wc = db.execute(
+            "INSERT INTO words (text_id, word) VALUES (?, ?)", (text_id, word)
+        )
+        wid = wc.lastrowid
+        word_ids[word] = wid
+        for py in groups:
+            db.execute(
+                "INSERT INTO readings (word_id, pinyin_json) VALUES (?, ?)",
+                (wid, json.dumps(py, ensure_ascii=False)),
+            )
+    db.commit()
+    return text_id
+
+
+def long_example_cross_anchor() -> tuple[int, int]:
+    """长课文示例中跨页词的全局字位区间（含起点、不含终点）。
+
+    取跨过单页边界（第 PAGE_SIZE_DEFAULT 格前后）的那次出现，
+    保证首字在当前页、尾字必须翻到后页才能点到。
+    """
+    units = han_units(LONG_EXAMPLE_CONTENT)
+    n = len(LONG_EXAMPLE_CROSS_SPAN)
+    boundary = PAGE_SIZE_DEFAULT - 1
+    for i in range(len(units) - n + 1):
+        if "".join(u["ch"] for u in units[i : i + n]) != LONG_EXAMPLE_CROSS_SPAN:
+            continue
+        if i <= boundary < i + n:
+            return i, i + n
+    raise RuntimeError("长课文示例中未找到跨页词出现位置")

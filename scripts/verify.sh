@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 交付前核对：字节码编译 + 121 项端到端自测（Flask 测试客户端 + 临时 SQLite）。
+# 交付前核对：字节码编译 + 端到端自测（Flask 测试客户端 + 临时 SQLite）。
+# 含分页/跨页点选（T10），当前共 172 项断言。
 # 用法：bash scripts/verify.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."

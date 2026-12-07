@@ -17,19 +17,16 @@ from flask import (
 )
 
 from . import db as db_module
-from .engine import (
-    is_han_char,
-    normalize_syllables,
-    build_runs,
-    han_units,
-)
+from .engine import PAGE_SIZE_DEFAULT, is_han_char, normalize_syllables, build_runs, han_units
 from .services import (
     analyze_lesson,
+    clamp_page,
     lesson_bootstrap_json,
+    lesson_sheet_pages,
     lesson_tokens,
     load_lesson,
-    present_lesson_tokens,
     seed_example,
+    seed_long_example,
     selection_marks,
 )
 
@@ -139,19 +136,45 @@ def create_example():
     return redirect(url_for("main.lesson_page", text_id=text_id))
 
 
+@bp.post("/texts/long-example")
+def create_long_example():
+    """长课文（124 字、两页）：用于演示跨页点首字→翻页→点尾字的连续指定。"""
+    db = db_module.get_db()
+    text_id = seed_long_example(db)
+    if wants_json():
+        return jsonify({"ok": True, "id": text_id, "url": url_for("main.lesson_page", text_id=text_id)})
+    flash(
+        "已创建长课文示例：注音区分两页（每页至多 100 个字格），"
+        "可进入指定模式，在第 1 页末尾点首字后翻到第 2 页继续点同一连续汉字段的尾字。",
+        "success",
+    )
+    return redirect(url_for("main.lesson_page", text_id=text_id))
+
+
 # ---------------------------------------------------------------- 课文工作台
 
-def _render_lesson(text_id: int):
-    db = db_module.get_db()
+def _lesson_view(db, text_id: int):
+    """装载一节课并算出分析、注音区页面（每页至多 PAGE_SIZE_DEFAULT 个字格）。"""
     lesson = load_lesson(db, text_id)
     if lesson is None:
+        return None
+    analysis = analyze_lesson(lesson)
+    pages = lesson_sheet_pages(lesson, analysis, PAGE_SIZE_DEFAULT)
+    bootstrap = lesson_bootstrap_json(lesson)
+    return lesson, analysis, pages, bootstrap
+
+
+def _render_lesson(text_id: int, page_no: int = 1):
+    db = db_module.get_db()
+    view = _lesson_view(db, text_id)
+    if view is None:
         from flask import abort
 
         abort(404)
-    analysis = analyze_lesson(lesson)
-    tokens = present_lesson_tokens(lesson_tokens(lesson, analysis), selection_marks(analysis))
-    marks = selection_marks(analysis)
-    bootstrap = lesson_bootstrap_json(lesson)
+    lesson, analysis, pages, bootstrap = view
+    total_pages = len(pages)
+    page_no = clamp_page(page_no, total_pages)
+    current = pages[page_no - 1]
     return render_template(
         "lesson.html",
         lesson=lesson,
@@ -159,21 +182,54 @@ def _render_lesson(text_id: int):
         words=lesson["words"],
         selections=analysis["selections"],
         analysis=analysis,
-        tokens=tokens,
-        marks=marks,
+        tokens=current["tokens"],
+        sheet_pages=pages,
+        current_page=page_no,
+        total_pages=total_pages,
+        page_size=PAGE_SIZE_DEFAULT,
+        marks=selection_marks(analysis),
         bootstrap=bootstrap,
     )
 
 
 @bp.get("/texts/<int:text_id>")
 def lesson_page(text_id: int):
-    return _render_lesson(text_id)
+    # 无 JS 环境也能用 ?page=n 翻页；非法/越界页码在渲染时收敛
+    return _render_lesson(text_id, request.args.get("page", 1))
+
+
+@bp.get("/api/texts/<int:text_id>/sheet")
+def sheet_json(text_id: int):
+    """注音区按页数据：DOM 中只保留当前页字格，标点/换行随原文 token 返回。"""
+    db = db_module.get_db()
+    view = _lesson_view(db, text_id)
+    if view is None:
+        return jsonify({"ok": False, "error": "课文不存在"}), 404
+    _lesson, analysis, pages, _bootstrap = view
+    total_pages = len(pages)
+    requested = request.args.get("page", 1)
+    page_no = clamp_page(requested, total_pages)
+    page = pages[page_no - 1]
+    return jsonify(
+        {
+            "ok": True,
+            "page": page_no,
+            "requested_page": requested if str(requested).isdigit() else page_no,
+            "total_pages": total_pages,
+            "page_size": PAGE_SIZE_DEFAULT,
+            "han_count": analysis["han_count"],
+            "han_start": page["han_start"],
+            "han_end": page["han_end"],
+            "han_on_page": page["han_count"],
+            "tokens": page["tokens"],
+        }
+    )
 
 
 @bp.post("/texts/<int:text_id>/update")
 def update_text(text_id: int):
     db = db_module.get_db()
-    row = db.execute("SELECT id FROM texts WHERE id=?").fetchone()
+    row = db.execute("SELECT id FROM texts WHERE id=?", (text_id,)).fetchone()
     if row is None:
         raise MutationError("课文不存在", 404)
     data = request_data()

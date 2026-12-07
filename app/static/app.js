@@ -1,6 +1,8 @@
 /* 识字拼音课文工作台前端增强：
  * - 词表录入：按字数动态生成逐字读音框，多组读音
- * - 课文点选：指定模式下选择同一段内的字位区间
+ * - 注音区分页：每页至多 PAGE_SIZE 个注音字格，DOM 中只留当前页；
+ *   标点/换行随原文 token 原样渲染；取页失败时留在原页、保留已点字位并可重试
+ * - 课文点选：指定模式下选择同一段内的字位区间，支持先点首字再翻页点尾字
  * - 模态框：为片段选择词/读音，支持新建与对失效选择的重选
  * - 删除确认、首页示例填充
  * 所有写操作仍是原生表单 POST（PRG），JS 只负责采集与交互。
@@ -25,6 +27,13 @@
     return node;
   }
 
+  // 部分旧环境/测试 DOM 无 scrollIntoView，做防御性封装
+  function scrollTo(node, block) {
+    if (node && typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ behavior: "smooth", block: block || "center" });
+    }
+  }
+
   function showInlineError(form, message) {
     let box = form.querySelector(".js-form-error");
     if (!box) {
@@ -33,7 +42,7 @@
     }
     box.textContent = message;
     box.hidden = false;
-    box.scrollIntoView({ behavior: "smooth", block: "center" });
+    scrollTo(box, "center");
   }
 
   /* ---------------- 删除确认（所有 data-confirm 表单） ---------------- */
@@ -198,14 +207,175 @@
     });
   });
 
-  /* ---------------- 指定模式 + 模态框 ---------------- */
+  /* ---------------- 注音区分页 + 指定模式 + 模态框 ---------------- */
   const sheet = document.getElementById("text-sheet");
   const modal = document.getElementById("pick-modal");
   if (sheet && modal) {
-    const textId = document.querySelector(".workbench")?.dataset.textId || "";
+    const workbench = document.querySelector(".workbench");
+    const textId = workbench?.dataset.textId || "";
     const bootstrapNode = document.getElementById("lesson-bootstrap");
     const boot = bootstrapNode ? JSON.parse(bootstrapNode.textContent) : { words: [], selections: [] };
+    const PAGE_SIZE = Number(boot.page_size || sheet.dataset.pageSize || 100);
 
+    const sheetUrl = (page) => `/api/texts/${textId}/sheet?page=${page}`;
+    const storageKey = `pinyin-sheet-page:${textId}`;
+    // 全文汉字数组（按全文字位），翻页后 DOM 里没有的字也能拼出选区文字
+    const allHan = Array.from(boot.content || "").filter((c) => HAN_RANGE.test(c));
+
+    const pageStatus = document.getElementById("page-status");
+    const pickCrossNote = document.getElementById("pick-cross-note");
+
+    /* ---------- DOM 构建：把服务端 token 重建为字格/原文节点 ---------- */
+    function buildHanCell(t) {
+      const cell = el("button", {
+        type: "button",
+        class: t.cls || "han-cell",
+        id: `han-${t.hi}`,
+        "data-hi": String(t.hi),
+        "data-run": String(t.run == null ? -1 : t.run),
+        "data-ch": t.ch,
+        title: t.title || "",
+      }, [
+        el("span", { class: "py", text: t.py || "" }),
+        el("span", { class: "hz", text: t.ch }),
+      ]);
+      return cell;
+    }
+
+    function renderTokens(tokens) {
+      sheet.innerHTML = "";
+      tokens.forEach((t) => {
+        if (t.kind === "han") {
+          sheet.appendChild(buildHanCell(t));
+        } else {
+          // textContent 赋值可原样保留标点、空格与换行（配合 white-space: pre-wrap）
+          sheet.appendChild(el("span", { class: "raw-ch", text: t.ch }));
+        }
+      });
+    }
+
+    function setStatus(message, isError) {
+      if (!message) {
+        pageStatus.hidden = true;
+        pageStatus.textContent = "";
+        pageStatus.classList.remove("is-error");
+        return;
+      }
+      pageStatus.hidden = false;
+      pageStatus.textContent = message;
+      pageStatus.classList.toggle("is-error", !!isError);
+    }
+
+    /* ---------- 分页状态 ---------- */
+    let currentPage = Number((document.querySelector(".pager-current") || {}).textContent || 1);
+    let totalPages = Number(sheet.dataset.totalPages || 1);
+    let requestSeq = 0;
+
+    function updatePagers(payload) {
+      currentPage = payload.page;
+      totalPages = payload.total_pages;
+      document.querySelectorAll(".pager").forEach((pager) => {
+        pager.querySelectorAll(".pager-current").forEach((n) => { n.textContent = String(currentPage); });
+        pager.querySelectorAll(".pager-link").forEach((link) => {
+          // 用链接文本语义决定目标页，避免上一轮 data-page 被改写后失真
+          const label = link.textContent;
+          let target;
+          if (label.includes("首页")) target = 1;
+          else if (label.includes("末页")) target = totalPages;
+          else if (label.includes("上一页")) target = Math.max(1, currentPage - 1);
+          else if (label.includes("下一页")) target = Math.min(totalPages, currentPage + 1);
+          else target = Number(link.dataset.page) || currentPage;
+          const disabled = target === currentPage;
+          link.classList.toggle("is-disabled", disabled);
+          if (disabled) {
+            link.setAttribute("aria-disabled", "true");
+            link.tabIndex = -1;
+          } else {
+            link.removeAttribute("aria-disabled");
+            link.tabIndex = 0;
+          }
+          link.dataset.page = String(target);
+          link.href = `/texts/${textId}?page=${target}`;
+        });
+        const rangeNode = pager.querySelector(".pager-range");
+        if (rangeNode) {
+          rangeNode.textContent = payload.han_on_page
+            ? `本页字位 ${payload.han_start + 1}–${payload.han_end}（共 ${payload.han_count} 个汉字，每页至多 ${payload.page_size} 格）`
+            : `本页无字格（共 ${payload.han_count} 个汉字，每页至多 ${payload.page_size} 格）`;
+        }
+      });
+    }
+
+    /* ---------- 取页：失败留在原页、已点字位照留、可重试 ---------- */
+    function loadPage(page, afterLoad) {
+      const wanted = Math.max(1, Math.min(Number(page) || 1, totalPages || 1));
+      const seq = ++requestSeq;
+      return fetch(sheetUrl(wanted), { headers: { Accept: "application/json" } })
+        .then((resp) => {
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          return resp.json();
+        })
+        .then((data) => {
+          if (!data || data.ok !== true) throw new Error("bad payload");
+          if (seq !== requestSeq) return; // 已有更新的翻页请求，丢弃过期响应
+          renderTokens(data.tokens);
+          updatePagers(data);
+          // 重建 DOM 后按全文字位重新应用选区高亮，往回翻也能看到原处选区
+          paintRange();
+          try { sessionStorage.setItem(storageKey, String(data.page)); } catch (_e) { /* 隐私模式等忽略 */ }
+          setStatus("");
+          if (typeof afterLoad === "function") afterLoad(data);
+        })
+        .catch((err) => {
+          if (seq !== requestSeq) return;
+          // 目标页没加载出来：DOM、当前页与已点字位全部保持不动
+          setStatus(`第 ${wanted} 页没有加载出来（${err && err.message ? err.message : "网络错误"}），仍停在第 ${currentPage} 页，已点的字位保留，可再试一次。`, true);
+        });
+    }
+
+    /* ---------- 分页条点击（无 JS 时退化为普通链接整页刷新） ---------- */
+    document.querySelectorAll(".pager-link").forEach((link) => {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        const target = Number(link.dataset.page);
+        if (!Number.isFinite(target) || target === currentPage
+            || link.getAttribute("aria-disabled") === "true") return;
+        setStatus(`正在加载第 ${target} 页…`);
+        loadPage(target, () => {
+          scrollTo(sheet, "start");
+        });
+      });
+    });
+
+    /* ---------- 按全文字位跳到所在页（阻断项/指定卡片定位） ---------- */
+    function gotoHi(hi, then) {
+      const targetPage = Math.floor(Number(hi) / PAGE_SIZE) + 1;
+      if (targetPage === currentPage) {
+        const node = document.getElementById(`han-${hi}`);
+        if (node) scrollTo(node, "center");
+        if (typeof then === "function") then();
+        return;
+      }
+      setStatus(`正在加载第 ${targetPage} 页…`);
+      loadPage(targetPage, () => {
+        const node = document.getElementById(`han-${hi}`);
+        if (node) {
+          scrollTo(node, "center");
+          node.classList.add("flash-anchor");
+          window.setTimeout(() => node.classList.remove("flash-anchor"), 1600);
+        }
+        if (typeof then === "function") then();
+      });
+    }
+
+    document.addEventListener("click", (event) => {
+      const gotoLink = event.target.closest(".js-goto-hi");
+      if (!gotoLink || !document.body.contains(sheet)) return;
+      event.preventDefault();
+      gotoHi(Number(gotoLink.dataset.hi));
+    });
+
+    /* ---------- 指定模式 + 模态框 ---------- */
     const toggleBtn = document.getElementById("pick-toggle");
     const pickHint = document.getElementById("pick-hint");
     const pickBar = document.getElementById("pick-bar");
@@ -238,13 +408,27 @@
       return { start: lo, end: hi };
     }
 
+    // 选区文字按全文字位取（跨页时部分字格不在 DOM 里也能正确显示）
     function rangeLabel(start, end) {
-      let text = "";
-      for (let hi = start; hi < end; hi += 1) {
-        const c = cellByHi(hi);
-        text += c ? c.dataset.ch : "?";
+      return allHan.slice(start, end).join("") || "?";
+    }
+
+    function updateCrossNote() {
+      if (!pickCrossNote) return;
+      if (!picking || firstHi === null) {
+        pickCrossNote.hidden = true;
+        return;
       }
-      return text;
+      // 提示翻页继续点尾字：已离开首字所在页、选区已跨页，或首字恰为本页末格
+      const firstPage = Math.floor(firstHi / PAGE_SIZE);
+      const curPageIdx = currentPage - 1;
+      const range = currentRange();
+      const lastHiNow = range ? range.end - 1 : firstHi;
+      const atPageEnd = firstHi % PAGE_SIZE === PAGE_SIZE - 1;
+      const cross = firstPage !== curPageIdx
+        || Math.floor(lastHiNow / PAGE_SIZE) !== firstPage
+        || (curPageIdx === firstPage && atPageEnd);
+      pickCrossNote.hidden = !cross;
     }
 
     function paintRange() {
@@ -253,13 +437,15 @@
       if (!range) {
         rangeText.textContent = "";
         openBtn.disabled = true;
+        updateCrossNote();
         return;
       }
       for (let hi = range.start; hi < range.end; hi += 1) {
         cellByHi(hi)?.classList.add("pick-range");
       }
-      rangeText.textContent = `「${rangeLabel(range.start, range.end)}」（字位 ${range.start + 1}–${range.end}）`;
+      rangeText.textContent = `「${rangeLabel(range.start, range.end)}」（全文字位 ${range.start + 1}–${range.end}）`;
       openBtn.disabled = false;
+      updateCrossNote();
     }
 
     function setPicking(on) {
@@ -271,6 +457,7 @@
       pickBar.hidden = !on;
       if (!on) {
         firstHi = lastHi = firstRun = null;
+        if (pickCrossNote) pickCrossNote.hidden = true;
         paintRange();
       }
     }
@@ -289,6 +476,10 @@
       const hi = Number(cell.dataset.hi);
       const run = Number(cell.dataset.run);
       if (firstHi === null || run !== firstRun) {
+        // 翻页后若落在另一段连续汉字上，按新首字重新开始；同一段则视为尾字
+        if (firstHi !== null && run !== firstRun) {
+          setStatus("该字与首字不在同一段连续汉字内（中间有标点或换行），已把它作为新的首字。", false);
+        }
         firstHi = hi;
         lastHi = hi;
         firstRun = run;
@@ -387,10 +578,7 @@
       openModal({ mode: "create", start: range.start, end: range.end });
     });
 
-    document.addEventListener("click", (event) => {
-      const btn = event.target.closest("[data-reselect]");
-      if (!btn) return;
-      const sid = Number(btn.dataset.reselect);
+    function openReselect(sid) {
       const sel = boot.selections.find((s) => s.id === sid);
       if (!sel) return;
       openModal({
@@ -403,6 +591,16 @@
         hadReadingSnapshot: sel.issue_kind === "reading_deleted",
         wordMissing: sel.issue_kind === "word_deleted" || sel.word_id == null,
       });
+    }
+
+    // 重选：若锚点不在当前页，先翻页（全文字位不变）再弹模态框
+    document.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-reselect]");
+      if (!btn) return;
+      const sid = Number(btn.dataset.reselect);
+      const sel = boot.selections.find((s) => s.id === sid);
+      if (!sel) return;
+      gotoHi(sel.han_start, () => openReselect(sid));
     });
 
     wordSelect.addEventListener("change", () => {
@@ -424,5 +622,35 @@
         setWarning("请先选择一个与片段同字的词；若词表中没有，请先添加词表。");
       }
     });
+
+    /* ---------- 初始进入：恢复上次页码 / 定位锚点 / 重选回弹 ---------- */
+    function initialNavigation() {
+      const params = new URLSearchParams(window.location.search);
+      const hashHi = window.location.hash.startsWith("#han-")
+        ? Number(window.location.hash.slice(5))
+        : null;
+      const reselectId = params.get("reselect") ? Number(params.get("reselect")) : null;
+
+      let targetHi = null;
+      if (Number.isFinite(hashHi)) targetHi = hashHi;
+      else if (Number.isFinite(reselectId)) {
+        const sel = boot.selections.find((s) => s.id === reselectId);
+        if (sel) targetHi = sel.han_start;
+      }
+
+      if (targetHi !== null) {
+        gotoHi(targetHi, () => {
+          if (Number.isFinite(reselectId)) openReselect(reselectId);
+        });
+        return;
+      }
+      let saved = null;
+      try { saved = Number(sessionStorage.getItem(storageKey)); } catch (_e) { /* 忽略 */ }
+      if (Number.isFinite(saved) && saved >= 1 && saved <= totalPages && saved !== currentPage) {
+        loadPage(saved);
+      }
+    }
+
+    initialNavigation();
   }
 })();

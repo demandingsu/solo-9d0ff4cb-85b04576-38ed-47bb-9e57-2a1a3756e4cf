@@ -375,13 +375,19 @@ def main() -> int:
     check("表单校验失败仍 302（flash 错误）", resp.status_code == 302, f"status={resp.status_code}")
     flash_page = client.get(f"/texts/{t8}").get_data(as_text=True)
     check("错误提示出现在页面", "必须逐字对应" in flash_page)
+    # 编辑课文保存（回归：update_text 的 SQL 必须带 text_id 参数）
+    resp = form_post(f"/texts/{t8}/update", {"title": "山水改名", "content": "山水日月"})
+    check("编辑课文保存 302（SQL 参数正确）", resp.status_code == 302, f"status={resp.status_code}")
+    upd = client.get(f"/texts/{t8}").get_data(as_text=True)
+    check("保存后标题与新文字生效", "山水改名" in upd and "日月" in upd)
+    check("保存后按新内容重算（4 个汉字字格）", upd.count('id="han-') == 4)
 
     # ------------------------------------------------------------ T9
     section("T9 首页 / 健康检查 / 404 / 示例课")
     resp = client.get("/healthz")
     check("/healthz 200 ok", resp.status_code == 200 and resp.get_json().get("ok") is True)
     home = client.get("/").get_data(as_text=True)
-    check("首页列出课文", "切词一致性" in home and "表单建课" in home and "我的课文" in home)
+    check("首页列出课文", "切词一致性" in home and "山水改名" in home and "我的课文" in home)
     check("首页有新建表单与示例入口", 'action="/texts/create"' in home
           and 'action="/texts/example"' in home)
     check("不存在课文 -> 404", client.get("/texts/999999").status_code == 404)
@@ -398,6 +404,179 @@ def main() -> int:
     # 示例课走表单按钮也能创建
     resp = form_post("/texts/example", {})
     check("表单载入示例课 302", resp.status_code == 302 and "/texts/" in resp.headers["Location"])
+
+    # ------------------------------------------------------------ T10
+    section("T10 长课文分页：每页至多 100 格、跨页指定、打印仍为全文")
+    # T10.1 分页纯函数不变量（标点/换行随原文、拼回与原流一致）
+    from app.engine import is_han_char, paginate_tokens  # noqa: E402
+    from app.services import (  # noqa: E402
+        LONG_EXAMPLE_CONTENT,
+        clamp_page,
+        long_example_cross_anchor,
+        sheet_token_json,
+    )
+
+    demo_tokens = [
+        {"kind": "text", "ch": "“"},
+        *[{"kind": "han", "ch": "字", "hi": i, "info": {}} for i in range(100)],
+        {"kind": "text", "ch": "。"},
+        {"kind": "text", "ch": "\n"},
+        *[{"kind": "han", "ch": "字", "hi": i, "info": {}} for i in range(100, 205)],
+        {"kind": "han", "ch": "尾", "hi": 205, "info": {}},
+        {"kind": "text", "ch": "！"},
+    ]
+    demo_pages = paginate_tokens(demo_tokens, 100)
+    check("206 个汉字切成 3 页", len(demo_pages) == 3, f"pages={len(demo_pages)}")
+    check("各页汉字数 100/100/6", [p["han_count"] for p in demo_pages] == [100, 100, 6],
+          str([p["han_count"] for p in demo_pages]))
+    check("页字位区间正确", [p["han_start"] for p in demo_pages] == [0, 100, 200]
+          and [p["han_end"] for p in demo_pages] == [100, 200, 206],
+          str([(p["han_start"], p["han_end"]) for p in demo_pages]))
+    check("分页后 token 拼回与原流完全一致（标点/换行不丢）",
+          [t for p in demo_pages for t in p["tokens"]] == demo_tokens)
+    check("每个汉字恰好出现一次且全文字位不乱",
+          sorted(t["hi"] for p in demo_pages for t in p["tokens"] if t["kind"] == "han")
+          == list(range(206)))
+    check("页间原文（。\\n）跟在满页汉字之后归入前一页",
+          demo_pages[0]["tokens"][-3:] == [
+              {"kind": "han", "ch": "字", "hi": 99, "info": {}},
+              {"kind": "text", "ch": "。"},
+              {"kind": "text", "ch": "\n"}])
+    check("第二页不含第一页/第三页的汉字",
+          [t["hi"] for t in demo_pages[1]["tokens"] if t["kind"] == "han"] == list(range(100, 200)))
+    check("不产生只有标点的多余空页", all(p["han_count"] > 0 for p in demo_pages))
+    check("开头标点归入第一页", demo_pages[0]["tokens"][0] == {"kind": "text", "ch": "“"})
+    check("结尾标点归入最后一页", demo_pages[2]["tokens"][-1] == {"kind": "text", "ch": "！"})
+    check("空课文给单空页", paginate_tokens([], 100) == [{
+        "index": 0, "tokens": [], "han_count": 0, "han_start": None,
+        "han_end": None, "first_han": None, "last_han": None}])
+    check("页码收敛 clamp_page", clamp_page("abc", 3) == 1 and clamp_page(99, 3) == 3
+          and clamp_page(0, 3) == 1 and clamp_page(2, 3) == 2)
+
+    # T10.2 长课文种子与 HTTP 分页接口
+    resp, body = jpost("/texts/long-example", {})
+    check("长课文示例创建成功", resp.status_code == 200 and body.get("id"), str(body))
+    t10 = body["id"]
+    a10 = analysis(t10)
+    check("长课文共 124 个汉字、两段连续汉字",
+          a10["han_count"] == 124 and a10["run_count"] == 2,
+          f"han={a10['han_count']} runs={a10['run_count']}")
+    check("长课文开箱可打印（词表完整、拼音一致）", a10["printable"] is True, str(a10["blockers"]))
+
+    s1 = client.get(f"/api/texts/{t10}/sheet?page=1").get_json()
+    check("sheet 第 1 页 ok 且 100 个字格",
+          s1["ok"] and s1["page"] == 1 and s1["total_pages"] == 2 and s1["han_on_page"] == 100,
+          str({k: s1.get(k) for k in ("ok", "page", "total_pages", "han_on_page")}))
+    check("第 1 页 token 恰好 100 个汉字且字位 0–99",
+          [t["hi"] for t in s1["tokens"] if t["kind"] == "han"] == list(range(100)))
+    check("第 1 页不含句号/换行（它们跟在第 100 字之后属第 2 页）",
+          all(t["kind"] == "han" for t in s1["tokens"]))
+    s2 = client.get(f"/api/texts/{t10}/sheet?page=2").get_json()
+    check("sheet 第 2 页 24 个字格并带句号/换行原文 token",
+          s2["ok"] and s2["page"] == 2 and s2["han_on_page"] == 24
+          and [t["hi"] for t in s2["tokens"] if t["kind"] == "han"] == list(range(100, 124)),
+          str(s2.get("han_on_page")))
+    raw2 = "".join(t["ch"] for t in s2["tokens"] if t["kind"] == "text")
+    check("第 2 页保留原文标点与换行（。\\n）", "。" in raw2 and "\n" in raw2, repr(raw2))
+    check("两页原文 token 拼回等于课文非汉字字符",
+          "".join(t["ch"] for p in (s1["tokens"], s2["tokens"]) for t in p if t["kind"] == "text")
+          == "".join(c for c in LONG_EXAMPLE_CONTENT if not is_han_char(c)))
+    check("sheet token 为前端可渲染结构（cls/py/run）",
+          all({"kind", "ch", "hi", "run", "cls", "py"} <= set(t) for t in s1["tokens"]))
+    check("越界页码被收敛到末页（不报错、可重试）",
+          client.get(f"/api/texts/{t10}/sheet?page=99").get_json()["page"] == 2)
+    check("非法页码按第 1 页处理",
+          client.get(f"/api/texts/{t10}/sheet?page=abc").get_json()["page"] == 1)
+    check("不存在课文的 sheet 接口 404",
+          client.get("/api/texts/999999/sheet").status_code == 404)
+
+    # T10.3 工作台 HTML：DOM 只放当前页字格，分页条与全文字位链接
+    p1_html = client.get(f"/texts/{t10}").get_data(as_text=True)
+    cell_count = lambda h: h.count('id="han-')  # 每个注音字格带唯一 id="han-<hi>"
+    check("工作台第 1 页只渲染 100 个 han-cell",
+          cell_count(p1_html) == 100, f"cells={cell_count(p1_html)}")
+    check("第 100 字在第 1 页、第 101 字不在 DOM",
+          'id="han-99"' in p1_html and 'id="han-100"' not in p1_html)
+    check("分页条存在且标注第 1 / 2 页", 'class="pager ' in p1_html and "第" in p1_html
+          and "/ 2 页" in p1_html and 'data-page="2"' in p1_html)
+    check("分页链接为无 JS 兜底的 ?page=n 形式",
+          f"/texts/{t10}?page=2" in p1_html)
+    p2_html = client.get(f"/texts/{t10}?page=2").get_data(as_text=True)
+    check("?page=2 工作台渲染第 2 页 24 格且首格为 han-100",
+          'id="han-100"' in p2_html and 'id="han-0"' not in p2_html
+          and cell_count(p2_html) == 24)
+    check("第 2 页 DOM 中保留句号与换行原文", "raw-ch" in p2_html and "。" in p2_html)
+
+    # T10.4 跨页人工指定：锚点 98–102（首两字在第 1 页，尾两字在第 2 页）
+    hs, he = long_example_cross_anchor()
+    check("跨页词锚点确实跨过第 100 格边界", hs == 98 and he == 102
+          and hs // 100 != (he - 1) // 100, f"anchor=({hs},{he})")
+    dbconn = sqlite3.connect(db_path)
+    dbconn.row_factory = sqlite3.Row
+    cross_word = dbconn.execute(
+        "SELECT w.id AS wid, r.id AS rid FROM words w JOIN readings r ON r.word_id=w.id "
+        "WHERE w.text_id=? AND w.word=? ORDER BY r.id LIMIT 1", (t10, "秋冬春夏")
+    ).fetchone()
+    dbconn.close()
+    check("词表含跨页词「秋冬春夏」", cross_word is not None)
+    resp, body = jpost(f"/texts/{t10}/selections", {
+        "han_start": hs, "han_end": he,
+        "word_id": cross_word["wid"], "reading_id": cross_word["rid"]})
+    check("跨页指定（全文字位 99–102）保存成功", resp.status_code == 200 and body.get("ok"), str(body))
+    a10b = analysis(t10)
+    check("跨页指定后仍可打印", a10b["printable"] is True, str(a10b["blockers"]))
+    check("跨页指定进入分析结果且区间为全文字位",
+          any(s["han_start"] == hs and s["han_end"] == he for s in a10b["selections"]))
+    check("第 1 页可见选区起点高亮（is-anchored）",
+          "is-anchored" in client.get(f"/texts/{t10}?page=1").get_data(as_text=True))
+    check("翻回/翻到第 2 页也能看到同一选区的高亮",
+          "is-anchored" in client.get(f"/texts/{t10}?page=2").get_data(as_text=True))
+    # 定位链接按全文字位指向正确页码
+    p1_again = client.get(f"/texts/{t10}?page=1").get_data(as_text=True)
+    check("指定卡片「定位原处」指向第 2 页（98//100+1=1 对首字；阻断链接同规则）",
+          f"/texts/{t10}?page=1#han-{hs}" in p1_again)
+    p2_goto = client.get(f"/texts/{t10}?page=2").get_data(as_text=True)
+    check("尾字所在页的定位链接指向第 2 页",
+          f"/texts/{t10}?page=2#han-100" in p2_goto or 'data-hi="100"' in p2_goto)
+
+    # T10.5 打印页不按页截断：问题清零后输出整篇 124 格
+    pr10 = client.get(f"/texts/{t10}/print").get_data(as_text=True)
+    phan_count = pr10.count('class="p-han"')
+    check("打印页输出全部 124 个拼音字格（全文，不随工作台分页）",
+          phan_count == 124, f"p-han={phan_count}")
+    check("打印页包含第二段短句与原文标点（字格被标签分隔，逐字检查）",
+          all(f">{ch}<" in pr10 for ch in "日月山水") and pr10.count("。") >= 2)
+    check("可打印时不出现阻断报告", "print-blocked" not in pr10)
+
+    # T10.6 制造分歧后打印闸门仍对整篇生效（分页不影响阻断判定）
+    jpost(f"/texts/{t10}/words", {"word": "春", "readings": []})  # 已存在会 400，忽略
+    # 用「山」加第二组读音制造同字分歧
+    add_word_resp, _ = jpost(f"/texts/{t10}/words", {"word": "山", "readings": [["shān"]]})
+    check("重复加词被拒（不影响数据）", add_word_resp.status_code == 400)
+    dbconn = sqlite3.connect(db_path)
+    dbconn.row_factory = sqlite3.Row
+    shan = dbconn.execute("SELECT id FROM words WHERE text_id=? AND word='山'", (t10,)).fetchone()
+    dbconn.execute("INSERT INTO readings (word_id, pinyin_json) VALUES (?, ?)",
+                   (shan["id"], json.dumps(["shān2"], ensure_ascii=False)))
+    dbconn.commit()
+    dbconn.close()
+    a10c = analysis(t10)
+    check("出现分歧后整篇重新不可打印", a10c["printable"] is False
+          and any(b["type"] == "conflict" for b in a10c["blockers"]))
+    pr10b = client.get(f"/texts/{t10}/print").get_data(as_text=True)
+    check("有问题时打印页只给问题报告、不出拼音页",
+          "无法打印" in pr10b and 'class="p-han"' not in pr10b)
+    # 清掉问题：删掉刚加的第二读音，恢复可打印
+    dbconn = sqlite3.connect(db_path)
+    dbconn.row_factory = sqlite3.Row
+    bad_rid = dbconn.execute(
+        "SELECT id FROM readings WHERE word_id=? AND pinyin_json=?",
+        (shan["id"], json.dumps(["shān2"], ensure_ascii=False))).fetchone()["id"]
+    dbconn.close()
+    resp = client.post(f"/readings/{bad_rid}/delete", json={})
+    check("删除问题读音成功", resp.status_code == 200 and resp.get_json().get("ok"))
+    check("问题清零后恢复全文可打印", analysis(t10)["printable"] is True
+          and client.get(f"/texts/{t10}/print").get_data(as_text=True).count('class="p-han"') == 124)
 
     # ------------------------------------------------------------ 汇总
     print("\n" + "=" * 60)
